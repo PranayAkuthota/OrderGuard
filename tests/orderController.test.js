@@ -356,5 +356,117 @@ describe("controllers/orderController", () => {
     );
     assert.equal(resOtherOrder.statusCode, 403);
   });
+
+  it("retries transient WriteConflict errors inside createOrder without double-reserving or leaking sessions", async (t) => {
+    const { isTransientTransactionError } = orderController._helpers;
+
+    assert.equal(isTransientTransactionError({ code: 112 }), true);
+    assert.equal(isTransientTransactionError({ codeName: "WriteConflict" }), true);
+    assert.equal(
+      isTransientTransactionError({ errorLabels: ["TransientTransactionError"] }),
+      true
+    );
+    assert.equal(
+      isTransientTransactionError({ code: 112, isBusinessError: true }),
+      false
+    );
+    assert.equal(isTransientTransactionError({ code: 20, codeName: "IllegalOperation" }), false);
+
+    let startCount = 0;
+    let commitCount = 0;
+    let abortCount = 0;
+    let endCount = 0;
+
+    const fakeSession = {
+      startTransaction() {
+        startCount += 1;
+      },
+      async commitTransaction() {
+        commitCount += 1;
+      },
+      async abortTransaction() {
+        abortCount += 1;
+      },
+      async endSession() {
+        endCount += 1;
+      }
+    };
+    t.mock.method(mongoose, "startSession", async () => fakeSession);
+
+    const writeConflictErr = new Error("Write conflict during plan execution");
+    writeConflictErr.code = 112;
+    writeConflictErr.codeName = "WriteConflict";
+    writeConflictErr.errorLabelSet = new Set(["TransientTransactionError"]);
+
+    let productAttempts = 0;
+    let capturedOpts = null;
+    t.mock.method(Product, "findOneAndUpdate", async (_filter, _update, opts) => {
+      productAttempts += 1;
+      capturedOpts = opts;
+      if (productAttempts === 1) {
+        throw writeConflictErr;
+      }
+      return {
+        _id: VALID_PRODUCT_ID_1,
+        name: "Phone",
+        sku: "PH-1",
+        price: 100,
+        stock: 8,
+        reservedStock: 2,
+        status: "ACTIVE"
+      };
+    });
+    t.mock.method(Order.prototype, "save", async function saveStub() {
+      return this;
+    });
+
+    const req = {
+      user: CUSTOMER_USER,
+      body: {
+        customerName: "Retry Buyer",
+        customerEmail: "retry@example.com",
+        address: "100 Retry Rd",
+        items: [{ productId: VALID_PRODUCT_ID_1, quantity: 2 }]
+      }
+    };
+    const res = createMockRes();
+
+    await orderController.createOrder(req, res);
+
+    assert.equal(res.statusCode, 201);
+    assert.equal(startCount, 2);
+    assert.equal(abortCount, 1);
+    assert.equal(commitCount, 1);
+    assert.equal(endCount, 1);
+    assert.equal(productAttempts, 2);
+    assert.equal(capturedOpts.returnDocument, "after");
+    assert.equal(capturedOpts.new, undefined);
+
+    // Exhausting all retries returns 409 Conflict and still ends the session
+    t.mock.restoreAll();
+    let exhaustedStart = 0;
+    let exhaustedEnd = 0;
+    t.mock.method(mongoose, "startSession", async () => ({
+      startTransaction() {
+        exhaustedStart += 1;
+      },
+      async commitTransaction() {},
+      async abortTransaction() {},
+      async endSession() {
+        exhaustedEnd += 1;
+      }
+    }));
+    t.mock.method(Product, "findOneAndUpdate", async () => {
+      throw writeConflictErr;
+    });
+
+    const resExhausted = createMockRes();
+    await orderController.createOrder(req, resExhausted);
+
+    assert.equal(resExhausted.statusCode, 409);
+    assert.match(resExhausted.body, /concurrent inventory update/i);
+    assert.equal(exhaustedStart, 4);
+    assert.equal(exhaustedEnd, 1);
+  });
 });
 

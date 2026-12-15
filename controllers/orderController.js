@@ -7,6 +7,7 @@ const { syncProductAvailabilityStatus } = require("../utils/productStatus");
 
 const ALLOWED_ORDER_SORT_FIELDS = ["createdAt", "totalPrice", "status", "customerName"];
 const PRE_SHIPPED_STATUSES = new Set(["PENDING", "CONFIRMED", "PACKED"]);
+const MAX_TRANSACTION_RETRIES = 3;
 
 function createAppError(message, statusCode = 400, extra = {}) {
   const err = new Error(message);
@@ -68,6 +69,30 @@ function isUnsupportedTransactionError(err) {
 }
 
 /**
+ * Determine whether a MongoDB transaction failure is a transient write conflict
+ * safe to abort and retry from a fresh transaction.
+ */
+function isTransientTransactionError(err) {
+  if (
+    !err ||
+    err.isBusinessError ||
+    err.name === "ValidationError" ||
+    err.name === "CastError" ||
+    isUnsupportedTransactionError(err)
+  ) {
+    return false;
+  }
+
+  return (
+    err.code === 112 ||
+    err.codeName === "WriteConflict" ||
+    (typeof err.hasErrorLabel === "function" && err.hasErrorLabel("TransientTransactionError")) ||
+    (Array.isArray(err.errorLabels) && err.errorLabels.includes("TransientTransactionError")) ||
+    (err.errorLabelSet instanceof Set && err.errorLabelSet.has("TransientTransactionError"))
+  );
+}
+
+/**
  * Shared stock reservation and order persistence logic used by both transactional
  * and standalone compensation paths.
  */
@@ -78,7 +103,7 @@ async function reserveItemsAndCreateOrder(orderInput, { session = null, onReserv
   const orderItemsSnapshot = [];
 
   for (const item of items) {
-    const queryOpts = { new: true, runValidators: true };
+    const queryOpts = { returnDocument: "after", runValidators: true };
     if (session) {
       queryOpts.session = session;
     }
@@ -152,7 +177,7 @@ async function processOrderCreationWithCompensation(orderInput) {
         const rolledBack = await Product.findOneAndUpdate(
           { _id: mod.productId, reservedStock: { $gte: mod.quantity } },
           { $inc: { stock: mod.quantity, reservedStock: -mod.quantity } },
-          { new: true, runValidators: true }
+          { returnDocument: "after", runValidators: true }
         );
         if (!rolledBack) {
           rollbackFailures.push(
@@ -297,35 +322,55 @@ exports.createOrder = async (req, res) => {
   let session = null;
   try {
     session = await mongoose.startSession();
-    session.startTransaction();
 
-    const result = await processOrderCreation(orderInput, session);
-    await session.commitTransaction();
-    session.endSession();
-    return res.status(201).json(result);
-  } catch (err) {
-    if (session) {
+    for (let attempt = 0; attempt <= MAX_TRANSACTION_RETRIES; attempt += 1) {
+      session.startTransaction();
       try {
-        await session.abortTransaction();
-      } catch (abortErr) {
-        // Ignore abort errors when standalone MongoDB does not support transactions
-      }
-      session.endSession();
-    }
-
-    if (isUnsupportedTransactionError(err)) {
-      console.warn("MongoDB replica sets are not configured. Falling back to compensatory atomic stock updates...");
-      try {
-        const result = await processOrderCreationWithCompensation(orderInput);
+        const result = await processOrderCreation(orderInput, session);
+        await session.commitTransaction();
         return res.status(201).json(result);
-      } catch (fallbackErr) {
-        console.error("Order creation failed on fallback compensation:", fallbackErr);
-        return res.status(fallbackErr.statusCode || 400).send(fallbackErr.message);
+      } catch (err) {
+        try {
+          await session.abortTransaction();
+        } catch (abortErr) {
+          // Ignore abort errors when standalone MongoDB does not support transactions or server already aborted
+        }
+
+        if (isUnsupportedTransactionError(err)) {
+          console.warn("MongoDB replica sets are not configured. Falling back to compensatory atomic stock updates...");
+          try {
+            const result = await processOrderCreationWithCompensation(orderInput);
+            return res.status(201).json(result);
+          } catch (fallbackErr) {
+            console.error("Order creation failed on fallback compensation:", fallbackErr);
+            return res.status(fallbackErr.statusCode || 400).send(fallbackErr.message);
+          }
+        }
+
+        if (isTransientTransactionError(err) && attempt < MAX_TRANSACTION_RETRIES) {
+          const backoffMs = 15 * (attempt + 1) + Math.floor(Math.random() * 15);
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          continue;
+        }
+
+        if (isTransientTransactionError(err)) {
+          console.error("Order creation failed after transient transaction retries:", err);
+          return res
+            .status(409)
+            .send("Order could not be completed due to concurrent inventory update; please retry ❌");
+        }
+
+        console.error("Order creation failed:", err);
+        return res.status(err.statusCode || 400).send(err.message);
       }
     }
-
-    console.error("Order creation failed:", err);
-    return res.status(err.statusCode || 400).send(err.message);
+  } catch (sessionErr) {
+    console.error("Order creation session error:", sessionErr);
+    return res.status(sessionErr.statusCode || 500).send(sessionErr.message);
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
 
@@ -344,7 +389,7 @@ async function applyInventoryTransition(items, { restoreStock }) {
       const updated = await Product.findOneAndUpdate(
         { _id: item.productId, reservedStock: { $gte: item.quantity } },
         { $inc: incUpdate },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
       );
 
       if (!updated) {
@@ -375,7 +420,7 @@ async function applyInventoryTransition(items, { restoreStock }) {
         const reverted = await Product.findOneAndUpdate(
           filter,
           { $inc: revertInc },
-          { new: true, runValidators: true }
+          { returnDocument: "after", runValidators: true }
         );
         if (!reverted) {
           rollbackErrors.push(`${item.productId}: unable to revert inventory`);
@@ -431,7 +476,7 @@ exports.updateOrderStatus = async (req, res) => {
     const updatedOrder = await Order.findOneAndUpdate(
       { _id: orderId, status: currentStatus },
       { $set: { status: newStatus } },
-      { new: true, runValidators: true }
+      { returnDocument: "after", runValidators: true }
     );
 
     if (!updatedOrder) {
@@ -450,7 +495,7 @@ exports.updateOrderStatus = async (req, res) => {
         await Order.findOneAndUpdate(
           { _id: orderId, status: newStatus },
           { $set: { status: currentStatus } },
-          { new: true, runValidators: true }
+          { returnDocument: "after", runValidators: true }
         );
         return res.status(invErr.statusCode || 500).send(invErr.message);
       }
@@ -465,5 +510,6 @@ exports.updateOrderStatus = async (req, res) => {
 
 exports._helpers = {
   normalizeAndValidateOrderItems,
-  isUnsupportedTransactionError
+  isUnsupportedTransactionError,
+  isTransientTransactionError
 };

@@ -77,7 +77,7 @@ exports.reduceInventory = async (req, res) => {
     const product = await Product.findOneAndUpdate(
       { _id: product_id, stock: { $gte: quantity } },
       { $inc: { stock: -quantity } },
-      { new: true, runValidators: true }
+      { returnDocument: "after", runValidators: true }
     );
 
     if (!product) {
@@ -156,7 +156,7 @@ exports.updateInventory = async (req, res) => {
     }
 
     const product = await Product.findByIdAndUpdate(id, updateData, {
-      new: true,
+      returnDocument: "after",
       runValidators: true
     });
 
