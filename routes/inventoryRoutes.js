@@ -11,21 +11,22 @@ const {
 } = require("../controllers/inventoryController");
 
 const auth = require("../middleware/authMiddleware");
+const { requireRole } = auth;
 
 // Get all inventory
 router.get("/", getInventory);
 
-// Reduce stock (protected)
-router.post("/reduce", auth, reduceInventory);
+// Reduce stock (seller-only)
+router.post("/reduce", auth, requireRole("SELLER"), reduceInventory);
 
-// Add inventory
-router.post("/add", addInventory);
+// Add inventory (seller-only)
+router.post("/add", auth, requireRole("SELLER"), addInventory);
 
-// Update inventory
-router.put("/:id", updateInventory);
+// Update inventory (seller-only)
+router.put("/:id", auth, requireRole("SELLER"), updateInventory);
 
-// Delete inventory
-router.delete("/:id", deleteInventory);
+// Delete inventory (seller-only)
+router.delete("/:id", auth, requireRole("SELLER"), deleteInventory);
 
 // Get single product
 router.get("/:id", getInventoryById);

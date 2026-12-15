@@ -11,7 +11,6 @@ const Register = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [role, setRole] = useState("CUSTOMER"); // Role selection state
 
   const {
     register,
@@ -25,10 +24,10 @@ const Register = () => {
   const onSubmit = async (data) => {
     setLoading(true);
     try {
-      const res = await registerUser(data.name, data.email, data.password, role);
+      const res = await registerUser(data.name, data.email, data.password, "CUSTOMER");
       toast.success("Account successfully created! Welcome to OrderGuard 🚀");
       if (res.user.role === "SELLER") {
-        navigate("/");
+        navigate("/dashboard");
       } else {
         navigate("/store");
       }
@@ -58,34 +57,8 @@ const Register = () => {
 
         {/* Register Form */}
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-secondary-300 uppercase tracking-wide mb-1.5">
-              Account Type
-            </label>
-            <div className="flex space-x-2 text-xs">
-              <button
-                type="button"
-                onClick={() => setRole("CUSTOMER")}
-                className={`flex-1 py-2 px-3 border rounded-lg font-semibold text-center transition-all ${
-                  role === "CUSTOMER"
-                    ? "border-primary-500 bg-primary-50/20 text-primary-600 dark:bg-primary-950/20 dark:text-primary-400"
-                    : "border-slate-200 dark:border-secondary-700 text-slate-500"
-                }`}
-              >
-                Customer
-              </button>
-              <button
-                type="button"
-                onClick={() => setRole("SELLER")}
-                className={`flex-1 py-2 px-3 border rounded-lg font-semibold text-center transition-all ${
-                  role === "SELLER"
-                    ? "border-primary-500 bg-primary-50/20 text-primary-600 dark:bg-primary-950/20 dark:text-primary-400"
-                    : "border-slate-200 dark:border-secondary-700 text-slate-500"
-                }`}
-              >
-                Seller (Merchant)
-              </button>
-            </div>
+          <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-secondary-700 bg-slate-50 dark:bg-secondary-900/50 text-xs text-slate-600 dark:text-secondary-300">
+            Public sign-up creates a <span className="font-semibold">Customer</span> account. Seller accounts are provisioned by an administrator.
           </div>
 
           <div>

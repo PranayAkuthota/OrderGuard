@@ -1,9 +1,11 @@
 const Order = require("../models/order");
+const { parsePagination, escapeRegex } = require("../utils/queryHelpers");
 
 // Get all customers (aggregated from orders)
 exports.getCustomers = async (req, res) => {
   try {
-    const { search, page = 1, limit = 10 } = req.query;
+    const { search } = req.query;
+    const { page, limit, skip } = parsePagination(req.query);
 
     // MongoDB Aggregation Pipeline
     const pipeline = [
@@ -30,11 +32,12 @@ exports.getCustomers = async (req, res) => {
 
     // Filter by search term
     if (search) {
+      const safeRegex = escapeRegex(search);
       pipeline.push({
         $match: {
           $or: [
-            { name: { $regex: search, $options: "i" } },
-            { email: { $regex: search, $options: "i" } }
+            { name: { $regex: safeRegex, $options: "i" } },
+            { email: { $regex: safeRegex, $options: "i" } }
           ]
         }
       });
@@ -47,12 +50,8 @@ exports.getCustomers = async (req, res) => {
     allCustomers.sort((a, b) => new Date(b.lastOrderDate) - new Date(a.lastOrderDate));
 
     // Pagination
-    const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
     const total = allCustomers.length;
-    const skip = (pageNum - 1) * limitNum;
-    
-    const paginatedCustomers = allCustomers.slice(skip, skip + limitNum);
+    const paginatedCustomers = allCustomers.slice(skip, skip + limit);
 
     // Format with status
     const customersWithStatus = paginatedCustomers.map(c => ({
@@ -63,8 +62,8 @@ exports.getCustomers = async (req, res) => {
     res.json({
       customers: customersWithStatus,
       total,
-      page: pageNum,
-      pages: Math.ceil(total / limitNum)
+      page,
+      pages: Math.ceil(total / limit)
     });
   } catch (err) {
     console.error("getCustomers error:", err);

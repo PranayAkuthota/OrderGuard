@@ -1,52 +1,59 @@
+const mongoose = require("mongoose");
 const Product = require("../models/Product");
+const { parsePagination, escapeRegex, parseSort } = require("../utils/queryHelpers");
+const { syncProductAvailabilityStatus } = require("../utils/productStatus");
+
+const ALLOWED_INVENTORY_SORT_FIELDS = ["createdAt", "name", "sku", "price", "stock", "category"];
+const ALLOWED_UPDATE_FIELDS = [
+  "name",
+  "sku",
+  "description",
+  "category",
+  "price",
+  "stock",
+  "reservedStock",
+  "reorderThreshold",
+  "imageUrl",
+  "status"
+];
 
 // Get all inventory with pagination, filtering, search, and sorting
 exports.getInventory = async (req, res) => {
   try {
-    const { search, category, status, sort, page = 1, limit = 10 } = req.query;
+    const { search, category, status, sort } = req.query;
+    const { page, limit, skip } = parsePagination(req.query);
 
     const query = {};
 
-    // Search filter (name or SKU)
     if (search) {
+      const safeRegex = escapeRegex(search);
       query.$or = [
-        { name: { $regex: search, $options: "i" } },
-        { sku: { $regex: search, $options: "i" } }
+        { name: { $regex: safeRegex, $options: "i" } },
+        { sku: { $regex: safeRegex, $options: "i" } }
       ];
     }
 
-    // Category filter
     if (category && category !== "All") {
       query.category = category;
     }
 
-    // Status filter
     if (status && status !== "All") {
       query.status = status;
     }
 
-    // Sorting
-    let sortOption = { createdAt: -1 }; // default
-    if (sort) {
-      const [field, order] = sort.split("_");
-      sortOption = { [field]: order === "desc" ? -1 : 1 };
-    }
-
-    const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
-    const skip = (pageNum - 1) * limitNum;
+    const sortOption = parseSort(sort, ALLOWED_INVENTORY_SORT_FIELDS, { createdAt: -1 });
 
     const total = await Product.countDocuments(query);
     const products = await Product.find(query)
       .sort(sortOption)
       .skip(skip)
-      .limit(limitNum);
+      .limit(limit);
 
     res.json({
       products,
       total,
-      page: pageNum,
-      pages: Math.ceil(total / limitNum)
+      page,
+      pages: Math.ceil(total / limit)
     });
   } catch (err) {
     console.error("getInventory error:", err);
@@ -59,20 +66,25 @@ exports.reduceInventory = async (req, res) => {
   try {
     const { product_id, quantity } = req.body;
 
-    if (!product_id || !quantity || quantity <= 0) {
-      return res.status(400).send("Product ID and valid quantity required ❌");
+    if (!product_id || !mongoose.Types.ObjectId.isValid(product_id)) {
+      return res.status(400).send("Valid product ID is required ❌");
     }
 
-    // Atomically check if stock >= quantity and update
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      return res.status(400).send("Quantity must be a positive integer ❌");
+    }
+
     const product = await Product.findOneAndUpdate(
       { _id: product_id, stock: { $gte: quantity } },
       { $inc: { stock: -quantity } },
-      { new: true }
+      { new: true, runValidators: true }
     );
 
     if (!product) {
       return res.status(400).send("Not enough stock available ❌");
     }
+
+    await syncProductAvailabilityStatus(product);
 
     res.send("Stock updated successfully ✅");
   } catch (err) {
@@ -90,7 +102,6 @@ exports.addInventory = async (req, res) => {
       return res.status(400).send("Name, SKU, Price, and Stock are required fields ❌");
     }
 
-    // Check unique SKU
     const existing = await Product.findOne({ sku });
     if (existing) {
       return res.status(400).send("Product with this SKU already exists ❌");
@@ -105,7 +116,7 @@ exports.addInventory = async (req, res) => {
       stock,
       imageUrl,
       status: status || (stock > 0 ? "ACTIVE" : "OUT_OF_STOCK"),
-      reorderThreshold: reorderThreshold || 10
+      reorderThreshold: reorderThreshold !== undefined ? reorderThreshold : 10
     });
 
     await product.save();
@@ -120,22 +131,41 @@ exports.addInventory = async (req, res) => {
 exports.updateInventory = async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData = req.body;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).send("Invalid Product ID ❌");
+    }
 
-    // If stock is updated, adjust status automatically if needed
+    const updateData = {};
+    for (const field of ALLOWED_UPDATE_FIELDS) {
+      if (req.body[field] !== undefined) {
+        updateData[field] = req.body[field];
+      }
+    }
+
     if (updateData.stock !== undefined) {
-      updateData.stock = parseInt(updateData.stock);
-      if (updateData.stock <= 0) {
+      const parsedStock = Number.parseInt(updateData.stock, 10);
+      if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+        return res.status(400).send("Stock must be a non-negative integer ❌");
+      }
+      updateData.stock = parsedStock;
+      if (parsedStock <= 0 && updateData.status !== "DRAFT") {
         updateData.status = "OUT_OF_STOCK";
-      } else if (updateData.status === "OUT_OF_STOCK") {
+      } else if (parsedStock > 0 && updateData.status === "OUT_OF_STOCK") {
         updateData.status = "ACTIVE";
       }
     }
 
-    const product = await Product.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
+    const product = await Product.findByIdAndUpdate(id, updateData, {
+      new: true,
+      runValidators: true
+    });
 
     if (!product) {
       return res.status(404).send("Product not found ❌");
+    }
+
+    if (updateData.stock !== undefined && updateData.status === undefined) {
+      await syncProductAvailabilityStatus(product);
     }
 
     res.json(product);
@@ -149,6 +179,10 @@ exports.updateInventory = async (req, res) => {
 exports.deleteInventory = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).send("Invalid Product ID ❌");
+    }
+
     const product = await Product.findByIdAndDelete(id);
 
     if (!product) {
@@ -166,6 +200,10 @@ exports.deleteInventory = async (req, res) => {
 exports.getInventoryById = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).send("Invalid Product ID ❌");
+    }
+
     const product = await Product.findById(id);
 
     if (!product) {

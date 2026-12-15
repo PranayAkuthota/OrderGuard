@@ -27,8 +27,8 @@ axiosInstance.interceptors.request.use(
 axiosInstance.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response && (error.response.status === 401 || error.response.status === 403)) {
-      // Clear token and redirect to login if unauthorized
+    if (error.response && error.response.status === 401) {
+      // Clear token and redirect to login if unauthenticated or token expired
       localStorage.removeItem("orderguard_token");
       localStorage.removeItem("orderguard_user");
       // Only redirect if we are not already on the login/register pages

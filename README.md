@@ -1,153 +1,136 @@
-<div align="center">
-  <div style="padding: 10px; border-radius: 10px; display: inline-block;">
-    <img src="https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/shield-check.svg" width="60" alt="OrderGuard Logo">
-  </div>
-  <br />
-  <h1>OrderGuard</h1>
-  <p><strong>Order Lifecycle & Inventory Consistency Engine</strong></p>
-  <p>A full-stack, enterprise-grade e-commerce backend platform and seller dashboard designed to ensure consistent order processing and prevent race conditions in high-volume inventory systems.</p>
-</div>
+# OrderGuard
 
-<hr />
+**Order Lifecycle & Inventory Consistency Engine**
 
-## 🚀 Overview
-
-OrderGuard is built to solve one of the hardest problems in e-commerce: **inventory consistency**. When multiple customers attempt to purchase the last available item simultaneously, race conditions can occur. OrderGuard utilizes atomic database operations and a strict state-machine architecture to ensure reliable, conflict-free order processing.
-
-Coupled with a **beautiful, responsive React dashboard**, OrderGuard allows merchants to track inventory, fulfill orders, analyze customer trends, and manage their storefront.
+OrderGuard is a Node.js/Express + MongoDB/Mongoose backend and React (Vite + Tailwind CSS) frontend for managing product inventory, customer orders, and fulfillment status transitions with atomic stock reservation checks.
 
 ---
 
-## ✨ Features
+## Core Capabilities
 
-### 🛡️ Robust Backend Engine
-- **Atomic Inventory Updates**: Prevents overselling and race conditions when multiple orders are placed simultaneously.
-- **Rule-Based Order State Machine**: Strict lifecycle enforcement (`PENDING` ➔ `PROCESSING` ➔ `SHIPPED` ➔ `DELIVERED` or `CANCELLED`).
-- **Secure Authentication**: Role-based Access Control (RBAC) via JSON Web Tokens (JWT) for both `SELLER` and `CUSTOMER` roles.
-- **20+ RESTful APIs**: Fully structured modular API endpoints for Products, Orders, Customers, and Authentication.
-
-### 💻 Premium Merchant Dashboard
-- **Real-Time Data Filtering**: Global search and debounced query bars to find specific orders or products instantly.
-- **Modern Glassmorphism UI**: High-end interface designed with Tailwind CSS and Lucide React icons.
-- **Analytics & Notifications**: Actionable insights on revenue, active buyers, and low-stock alerts.
-- **Storefront & Checkout Integration**: Fully functional customer-facing catalog and cart mockups.
-- **Dark Mode Support**: Seamless toggle between light and dark themes.
-
----
-
-## 🛠 Tech Stack
-
-### Frontend (Client)
-- **Framework**: React 18 (Vite)
-- **Routing**: React Router DOM v6
-- **Styling**: Tailwind CSS
-- **State & Form Management**: React Hook Form, Custom Context APIs
-- **Icons & Toast**: Lucide React, React Hot Toast
-
-### Backend (Server)
-- **Runtime**: Node.js & Express.js
-- **Database**: MongoDB (via Mongoose)
-- **Authentication**: JWT & bcryptjs
-- **Architecture**: MVC Pattern (Models, Views/React, Controllers)
+- **Order State Machine (`services/ruleEngine.js`)**
+  - Forward fulfillment path: `PENDING -> CONFIRMED -> PACKED -> SHIPPED -> DELIVERED`
+  - Cancellation path: `PENDING`, `CONFIRMED`, or `PACKED` -> `CANCELLED` (`SHIPPED`, `DELIVERED`, and `CANCELLED` are terminal with respect to cancellation/further forward transitions)
+- **Inventory Reservation & Rollback (`controllers/orderController.js`)**
+  - Validates positive integer quantities and aggregates duplicate `productId` line items before reserving stock (`stock >= quantity`, incrementing `reservedStock` and decrementing `stock`).
+  - Uses a MongoDB multi-document transaction (`mongoose.startSession()`) when connected to a replica set, and falls back to per-product atomic conditional updates with compensatory rollback on standalone MongoDB instances.
+  - Guards order status transitions with an atomic conditional update (`{ _id, status: currentStatus }`), ensures `reservedStock` cannot go negative (`reservedStock >= quantity`), and keeps `Product.status` (`ACTIVE` ↔ `OUT_OF_STOCK`) synchronized when stock hits `0` or is restored (leaving `DRAFT` untouched).
+- **JWT Authentication & Role-Based Access Control (`middleware/authMiddleware.js`)**
+  - Supports `CUSTOMER` and `SELLER` roles via `auth` and `requireRole(...roles)`.
+  - Public registration (`POST /auth/register`) creates `CUSTOMER` accounts only; `SELLER` accounts must be provisioned directly in the database or via seeding.
+- **Merchant Dashboard & Storefront (`frontend/`)**
+  - React + Vite + Tailwind CSS UI with seller management views (dashboard, orders, products, inventory, customers, analytics) and customer storefront/checkout/order tracking.
 
 ---
 
-## ⚙️ Environment Variables
+## API Endpoints
 
-To run this project, you will need to add the following environment variables to your `.env` file in the root directory:
+### Health
+- `GET /` — API health check
 
-`PORT` - The port your server runs on (e.g., `5001`)
+### Authentication (`/auth`)
+- `POST /auth/register` — Register a new `CUSTOMER` account
+- `POST /auth/login` — Authenticate and receive a JWT
 
-`MONGO_URI` - Your MongoDB connection string (Atlas or Local)
+### Inventory (`/inventory`)
+- `GET /inventory` — List products with search, category/status filters, sorting, and bounded pagination (`page >= 1`, `1 <= limit <= 100`)
+- `GET /inventory/:id` — Get a single product by ID
+- `POST /inventory/add` — Create a product (**Auth + `SELLER`**)
+- `POST /inventory/reduce` — Atomically decrement product stock (**Auth + `SELLER`**)
+- `PUT /inventory/:id` — Update allowlisted product fields (**Auth + `SELLER`**)
+- `DELETE /inventory/:id` — Delete a product (**Auth + `SELLER`**)
 
-`JWT_SECRET` - A secure random string for signing JWT tokens
+### Orders (`/order`)
+- `POST /order` — Create an order and reserve item stock (**Auth**)
+- `GET /order` — List orders (`CUSTOMER` sees own orders; `SELLER` sees all) (**Auth**)
+- `GET /order/:id` — Get order details (scoped to owner for `CUSTOMER`) (**Auth**)
+- `POST /order/status` — Transition order status and update inventory/reserves (**Auth + `SELLER`**)
 
-**Frontend Environment:**
-Inside the `frontend` folder, if you deploy or test remotely, ensure you provide:
-`VITE_API_URL` - URL pointing to the deployed backend server.
+### Customers (`/customers`)
+- `GET /customers` — Aggregated customer order metrics with search and bounded pagination (**Auth + `SELLER`**)
 
 ---
 
-## 💻 Run Locally
+## Environment Variables
 
-**1. Clone the project**
+Copy `.env.example` to `.env` at the repository root and configure:
 
-```bash
-git clone https://github.com/PranayAkuthota/OrderGuard.git
-cd OrderGuard
+```env
+PORT=5001
+MONGO_URI=mongodb://127.0.0.1:27017/orderguard
+JWT_SECRET=replace-with-a-long-random-secret
 ```
 
-**2. Setup Backend**
+- `JWT_SECRET` is required outside `NODE_ENV=test` (there is no hardcoded fallback secret in production/development).
+- `VITE_API_URL` (optional in `frontend/.env`): overrides the frontend API base URL (defaults to `http://localhost:5001`).
 
+---
+
+## Local Setup
+
+### 1. Backend
 ```bash
-# Install dependencies
 npm install
-
-# Create the .env file and add your MongoDB URI
-touch .env
-
-# Start the server (Node / Nodemon)
+cp .env.example .env
+# Ensure MongoDB is running locally or update MONGO_URI in .env
 npm run dev
 ```
 
-**3. Setup Frontend**
+On startup, `config/mongo.js` seeds 8 starter products automatically if the `products` collection is empty.
 
+### 2. Frontend
 ```bash
-# Open a new terminal tab
 cd frontend
-
-# Install dependencies
 npm install
-
-# Start the Vite development server
 npm run dev
 ```
 
-Your app will be available at `http://localhost:5176/`. 
+Vite serves the frontend locally (by default on `http://localhost:5173`).
 
 ---
 
-## 🚢 Deployment to Render
+## Running Tests
 
-OrderGuard is fully optimized for cloud deployment via [Render](https://render.com).
+Run the fast unit/controller test suite (mocked Mongoose models/sessions, no running `mongod` required):
 
-### Web Service (Backend)
-1. Set the **Build Command** to `npm install`.
-2. Set the **Start Command** to `node app.js`.
-3. Add `MONGO_URI` and `JWT_SECRET` in the Environment Variables section.
-4. Ensure MongoDB Atlas Network Access is set to allow connections from anywhere (`0.0.0.0/0`).
+```bash
+npm test
+```
 
-### Static Site (Frontend)
-1. Set the **Root Directory** to `frontend`.
-2. Set the **Build Command** to `npm install && npm run build`.
-3. Set the **Publish Directory** to `dist`.
-4. Add the `VITE_API_URL` environment variable pointing to your Web Service URL.
-5. In the Render Dashboard, add a **Rewrite Rule** (`/*` ➔ `/index.html`) to support React Router.
+The unit/controller suite (`tests/*.test.js`) covers:
+- Order state transition rules (`services/ruleEngine.js`)
+- JWT configuration, `auth` / `requireRole` middleware, route protection, and `CUSTOMER`-locked registration
+- Order item validation, duplicate `productId` aggregation, stock exhaustion, standalone rollback behavior, and concurrent `updateOrderStatus` protection
+- Inventory update field allowlisting, `ACTIVE`/`OUT_OF_STOCK` status synchronization, pagination bounds clamping, regex search escaping, `Order` schema indexes, and seller seed helpers
 
----
+### Live MongoDB Integration Verification
 
-## 📂 Project Structure
+To verify real MongoDB behavior (replica-set transaction vs. standalone fallback, `Order` index sync, and concurrent order/cancellation contention) against a running `mongod`:
 
-```text
-orderguard/
-├── controllers/          # Business logic for routes
-├── models/               # Mongoose DB schemas (Order, Product, User)
-├── routes/               # Express API endpoints
-├── services/             # Specialized services (Rule Engine)
-├── middleware/           # JWT auth and RBAC validation
-├── app.js                # Server entry point
-└── frontend/             # React Vite Application
-    ├── src/
-    │   ├── components/   # Reusable UI (Sidebar, Header, Table)
-    │   ├── context/      # Auth & Theme Providers
-    │   ├── layouts/      # Protected Route & Dashboard Layouts
-    │   ├── pages/        # Main App Views (Login, Dashboard, Inventory)
-    │   └── services/     # Axios API integrations
-    └── tailwind.config.js
+```bash
+# Optionally point to a dedicated database/replica set:
+# TEST_MONGO_URI=mongodb://127.0.0.1:27017/orderguard_integration_test npm run test:integration
+npm run test:integration
 ```
 
 ---
 
-<div align="center">
-  <p>Built with ❤️ by Pranaykumar Akuthota </p>
-</div>
+## Seller Provisioning (Local / Dev)
+
+Because `POST /auth/register` locks public sign-ups to `CUSTOMER`, create or promote a `SELLER` user with [scripts/seedSeller.js](scripts/seedSeller.js):
+
+```bash
+# Create a new SELLER account
+npm run seed:seller -- --email=seller@example.com --password=your-strong-password --name="Store Admin"
+
+# Or promote an existing user to SELLER
+npm run seed:seller -- --email=existing@example.com --promote
+```
+
+---
+
+## Standalone vs. Replica-Set MongoDB & Known Limitations
+
+- **Transactions vs. Compensation Fallback:** Multi-document ACID transactions require a MongoDB replica set (e.g., MongoDB Atlas or a local replica set). On standalone MongoDB, `POST /order` falls back to atomic per-item updates and executes a compensatory rollback if a subsequent item fails. If the Node process crashes mid-compensation or a rollback update fails, manual reconciliation may be required (rollback failures are surfaced explicitly as `500` errors).
+- **Seller Provisioning:** Public `/auth/register` always assigns the `CUSTOMER` role. Use `npm run seed:seller` (or update the user in MongoDB) to provision `SELLER` accounts.
+- **Test Scope:** `npm test` mocks Mongoose model and session calls so unit/controller tests run deterministically without requiring a live MongoDB instance. Use `npm run test:integration` against a running `mongod` to verify live transaction/fallback behavior, index creation, and concurrent writes.

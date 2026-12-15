@@ -4,7 +4,8 @@ const orderSchema = new mongoose.Schema({
   userId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",
-    required: false // Optional for anonymous or admin-entered orders
+    required: false, // Optional for anonymous or admin-entered orders
+    index: true
   },
   customerName: {
     type: String,
@@ -15,7 +16,8 @@ const orderSchema = new mongoose.Schema({
     type: String,
     required: true,
     lowercase: true,
-    trim: true
+    trim: true,
+    index: true
   },
   phone: {
     type: String,
@@ -54,10 +56,13 @@ const orderSchema = new mongoose.Schema({
   status: {
     type: String,
     enum: ["PENDING", "CONFIRMED", "PACKED", "SHIPPED", "DELIVERED", "CANCELLED"],
-    default: "PENDING"
+    default: "PENDING",
+    index: true
   }
 }, {
   timestamps: true
 });
+
+orderSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model("Order", orderSchema);

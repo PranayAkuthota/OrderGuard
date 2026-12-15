@@ -139,7 +139,8 @@ export const AuthProvider = ({ children }) => {
     const data = await authService.register(name, email, password, role);
     setUser(data.user);
     setToken(data.token);
-    addSystemNotification("INFO", "Account Registered", `Your OrderGuard ${role.toLowerCase()} account is ready!`);
+    const assignedRole = (data.user?.role || "CUSTOMER").toLowerCase();
+    addSystemNotification("INFO", "Account Registered", `Your OrderGuard ${assignedRole} account is ready!`);
     return data;
   };
 

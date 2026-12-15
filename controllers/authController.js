@@ -1,35 +1,38 @@
 const User = require("../models/User");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { getJwtSecret } = require("../config/jwt");
 
 // REGISTER
 exports.register = async (req, res) => {
   try {
-    const { name, email, password, role } = req.body;
+    const { name, email, password } = req.body;
 
     if (!name || !email || !password) {
       return res.status(400).send("All fields are required ❌");
     }
 
-    const existingUser = await User.findOne({ email });
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
       return res.status(400).send("Email is already registered ❌");
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
+    // Public registration is locked to CUSTOMER to prevent privilege escalation
     const user = new User({
       name,
-      email,
+      email: normalizedEmail,
       password: hashedPassword,
-      role: role || "CUSTOMER"
+      role: "CUSTOMER"
     });
 
     await user.save();
 
     const token = jwt.sign(
       { id: user._id, role: user.role },
-      process.env.JWT_SECRET || "secret123",
+      getJwtSecret(),
       { expiresIn: "7d" }
     );
 
@@ -57,7 +60,8 @@ exports.login = async (req, res) => {
       return res.status(400).send("Email and password are required ❌");
     }
 
-    const user = await User.findOne({ email });
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail });
     if (!user) return res.status(400).send("User not found ❌");
 
     const isMatch = await bcrypt.compare(password, user.password);
@@ -65,7 +69,7 @@ exports.login = async (req, res) => {
 
     const token = jwt.sign(
       { id: user._id, role: user.role },
-      process.env.JWT_SECRET || "secret123",
+      getJwtSecret(),
       { expiresIn: "7d" }
     );
 
