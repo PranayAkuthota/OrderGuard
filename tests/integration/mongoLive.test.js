@@ -151,4 +151,55 @@ describe("Live MongoDB integration verification", () => {
     assert.equal(afterCancel.reservedStock, 4);
     assert.equal(afterCancel.status, "ACTIVE");
   });
+
+  it("completes both concurrent orders when sufficient stock exists despite replica-set write conflicts", async () => {
+    const prod = await Product.create({
+      name: `Concurrent Retry Widget ${runId}`,
+      sku: `RETRY-SKU-${runId}`,
+      price: 15,
+      stock: 10,
+      reservedStock: 0,
+      status: "ACTIVE"
+    });
+    createdProductIds.push(prod._id);
+
+    const resA = createHttpCapture();
+    const resB = createHttpCapture();
+
+    await Promise.all([
+      orderController.createOrder(
+        {
+          user: customerUser,
+          body: {
+            customerName: "Concurrent A",
+            customerEmail: `ca-${runId}@example.com`,
+            address: "101 Retry Ave",
+            items: [{ productId: prod._id.toString(), quantity: 2 }]
+          }
+        },
+        resA
+      ),
+      orderController.createOrder(
+        {
+          user: customerUser,
+          body: {
+            customerName: "Concurrent B",
+            customerEmail: `cb-${runId}@example.com`,
+            address: "102 Retry Ave",
+            items: [{ productId: prod._id.toString(), quantity: 3 }]
+          }
+        },
+        resB
+      )
+    ]);
+
+    assert.equal(resA.statusCode, 201);
+    assert.equal(resB.statusCode, 201);
+    createdOrderIds.push(resA.body._id, resB.body._id);
+
+    const updated = await Product.findById(prod._id);
+    assert.equal(updated.stock, 5);
+    assert.equal(updated.reservedStock, 5);
+    assert.equal(updated.status, "ACTIVE");
+  });
 });
