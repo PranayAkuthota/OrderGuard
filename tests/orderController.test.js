@@ -468,5 +468,220 @@ describe("controllers/orderController", () => {
     assert.equal(exhaustedStart, 4);
     assert.equal(exhaustedEnd, 1);
   });
+
+  it("replays identical Idempotency-Key requests with 200 and rejects mismatched payloads with 409", async (t) => {
+    const baseBody = {
+      customerName: "Alice",
+      customerEmail: "alice@example.com",
+      address: "123 Main St",
+      items: [{ productId: VALID_PRODUCT_ID_1, quantity: 2 }]
+    };
+
+    // Case 1: Invalid Idempotency-Key headers and malformed payload return 400 before touching DB
+    for (const badKey of ["", "   ", "has space", "x".repeat(129)]) {
+      const resBadKey = createMockRes();
+      await orderController.createOrder(
+        { user: CUSTOMER_USER, headers: { "idempotency-key": badKey }, body: baseBody },
+        resBadKey
+      );
+      assert.equal(resBadKey.statusCode, 400);
+    }
+
+    const resBadEmail = createMockRes();
+    await orderController.createOrder(
+      { user: CUSTOMER_USER, body: { ...baseBody, customerEmail: "not-an-email" } },
+      resBadEmail
+    );
+    assert.equal(resBadEmail.statusCode, 400);
+
+    const resBadStatus = createMockRes();
+    await orderController.updateOrderStatus(
+      { user: SELLER_USER, body: { orderId: VALID_ORDER_ID, newStatus: "UNKNOWN_STATE" } },
+      resBadStatus
+    );
+    assert.equal(resBadStatus.statusCode, 400);
+
+    // Case 2: First request persists idempotencyKey + idempotencyHash and returns 201
+    let savedOrder = null;
+    t.mock.method(Order, "findOne", async () => savedOrder);
+    t.mock.method(mongoose, "startSession", async () => ({
+      startTransaction() {},
+      async commitTransaction() {},
+      async abortTransaction() {},
+      async endSession() {}
+    }));
+    let productUpdates = 0;
+    t.mock.method(Product, "findOneAndUpdate", async () => {
+      productUpdates += 1;
+      return {
+        _id: VALID_PRODUCT_ID_1,
+        name: "Phone",
+        sku: "PH-1",
+        price: 500,
+        stock: 8,
+        reservedStock: 2,
+        status: "ACTIVE"
+      };
+    });
+    t.mock.method(Order.prototype, "save", async function saveStub() {
+      savedOrder = this;
+      return this;
+    });
+
+    const req1 = {
+      user: CUSTOMER_USER,
+      headers: { "idempotency-key": "order-key-123" },
+      body: baseBody
+    };
+    const res1 = createMockRes();
+    await orderController.createOrder(req1, res1);
+
+    assert.equal(res1.statusCode, 201);
+    assert.equal(productUpdates, 1);
+    assert.equal(savedOrder.idempotencyKey, "order-key-123");
+    assert.equal(typeof savedOrder.idempotencyHash, "string");
+    assert.equal(savedOrder.idempotencyHash.length, 64);
+
+    // Case 3: Retry with identical payload (even aggregated from duplicates) returns 200 without touching stock
+    const resRetry = createMockRes();
+    await orderController.createOrder(
+      {
+        user: CUSTOMER_USER,
+        headers: { "Idempotency-Key": "order-key-123" },
+        body: {
+          ...baseBody,
+          customerEmail: "ALICE@EXAMPLE.COM",
+          items: [
+            { productId: VALID_PRODUCT_ID_1, quantity: 1 },
+            { productId: VALID_PRODUCT_ID_1, quantity: 1 }
+          ]
+        }
+      },
+      resRetry
+    );
+    assert.equal(resRetry.statusCode, 200);
+    assert.equal(resRetry.body, savedOrder);
+    assert.equal(productUpdates, 1);
+
+    // Case 4: Same Idempotency-Key with different payload returns 409 Conflict
+    const resConflict = createMockRes();
+    await orderController.createOrder(
+      {
+        user: CUSTOMER_USER,
+        headers: { "idempotency-key": "order-key-123" },
+        body: {
+          ...baseBody,
+          items: [{ productId: VALID_PRODUCT_ID_1, quantity: 5 }]
+        }
+      },
+      resConflict
+    );
+    assert.equal(resConflict.statusCode, 409);
+    assert.equal(productUpdates, 1);
+  });
+
+  it("recovers from concurrent E11000 Idempotency-Key duplicate errors in both transaction and standalone modes", async (t) => {
+    const { computeOrderPayloadHash } = require("../utils/idempotency");
+    const body = {
+      customerName: "Race Buyer",
+      customerEmail: "race@example.com",
+      address: "100 Concurrent Way",
+      items: [{ productId: VALID_PRODUCT_ID_1, quantity: 1 }]
+    };
+    const expectedHash = computeOrderPayloadHash(body);
+    const winningOrder = {
+      _id: VALID_ORDER_ID,
+      userId: CUSTOMER_USER.id,
+      idempotencyKey: "race-key-1",
+      idempotencyHash: expectedHash,
+      totalPrice: 250
+    };
+
+    const dupErr = new Error("E11000 duplicate key error collection");
+    dupErr.code = 11000;
+
+    // Pre-check returns null (simulated simultaneous arrival), post-conflict lookup returns winner
+    let findCalls = 0;
+    t.mock.method(Order, "findOne", async () => {
+      findCalls += 1;
+      return findCalls === 1 ? null : winningOrder;
+    });
+    t.mock.method(mongoose, "startSession", async () => ({
+      startTransaction() {},
+      async commitTransaction() {},
+      async abortTransaction() {},
+      async endSession() {}
+    }));
+    t.mock.method(Product, "findOneAndUpdate", async () => ({
+      _id: VALID_PRODUCT_ID_1,
+      name: "Widget",
+      sku: "W-1",
+      price: 250,
+      stock: 4,
+      reservedStock: 1,
+      status: "ACTIVE"
+    }));
+    t.mock.method(Order.prototype, "save", async () => {
+      throw dupErr;
+    });
+
+    const resTxDup = createMockRes();
+    await orderController.createOrder(
+      { user: CUSTOMER_USER, headers: { "idempotency-key": "race-key-1" }, body },
+      resTxDup
+    );
+    assert.equal(resTxDup.statusCode, 200);
+    assert.deepEqual(resTxDup.body, winningOrder);
+
+    // Standalone mode: reservation must roll back before replaying winner on E11000
+    t.mock.restoreAll();
+    const standaloneErr = new Error("Transaction numbers are only allowed on a replica set member or mongos");
+    standaloneErr.code = 20;
+    t.mock.method(mongoose, "startSession", async () => ({
+      startTransaction() {},
+      async commitTransaction() {},
+      async abortTransaction() {},
+      async endSession() {}
+    }));
+    let standaloneFindCalls = 0;
+    t.mock.method(Order, "findOne", async () => {
+      standaloneFindCalls += 1;
+      return standaloneFindCalls === 1 ? null : winningOrder;
+    });
+
+    const productUpdateFilters = [];
+    t.mock.method(Product, "findOneAndUpdate", async (filter) => {
+      productUpdateFilters.push(filter);
+      return {
+        _id: VALID_PRODUCT_ID_1,
+        name: "Widget",
+        sku: "W-1",
+        price: 250,
+        stock: productUpdateFilters.length === 1 ? 4 : 5,
+        reservedStock: productUpdateFilters.length === 1 ? 1 : 0,
+        status: "ACTIVE"
+      };
+    });
+    let saveAttempt = 0;
+    t.mock.method(Order.prototype, "save", async () => {
+      saveAttempt += 1;
+      if (saveAttempt === 1) throw standaloneErr;
+      throw dupErr;
+    });
+
+    const resStandaloneDup = createMockRes();
+    await orderController.createOrder(
+      { user: CUSTOMER_USER, headers: { "idempotency-key": "race-key-1" }, body },
+      resStandaloneDup
+    );
+    assert.equal(resStandaloneDup.statusCode, 200);
+    assert.deepEqual(resStandaloneDup.body, winningOrder);
+    // Call 1: aborted transaction reserve; Call 2: fallback reserve; Call 3: fallback rollback on E11000
+    assert.equal(productUpdateFilters.length, 3);
+    assert.deepEqual(productUpdateFilters[2], {
+      _id: VALID_PRODUCT_ID_1,
+      reservedStock: { $gte: 1 }
+    });
+  });
 });
 

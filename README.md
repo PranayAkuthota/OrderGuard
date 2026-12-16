@@ -15,6 +15,7 @@ OrderGuard is a Node.js/Express + MongoDB/Mongoose backend and React (Vite + Tai
   - Validates positive integer quantities and aggregates duplicate `productId` line items before reserving stock (`stock >= quantity`, incrementing `reservedStock` and decrementing `stock`).
   - Uses a MongoDB multi-document transaction (`mongoose.startSession()`) when connected to a replica set, and falls back to per-product atomic conditional updates with compensatory rollback on standalone MongoDB instances.
   - Guards order status transitions with an atomic conditional update (`{ _id, status: currentStatus }`), ensures `reservedStock` cannot go negative (`reservedStock >= quantity`), and keeps `Product.status` (`ACTIVE` ↔ `OUT_OF_STOCK`) synchronized when stock hits `0` or is restored (leaving `DRAFT` untouched).
+  - Supports an optional `Idempotency-Key` header on `POST /order`, backed by a partial unique index on `{ userId, idempotencyKey }` and a SHA-256 payload fingerprint (`200 OK` replay on identical retry without re-deducting inventory; `409 Conflict` if reused with a different payload).
 - **JWT Authentication & Role-Based Access Control (`middleware/authMiddleware.js`)**
   - Supports `CUSTOMER` and `SELLER` roles via `auth` and `requireRole(...roles)`.
   - Public registration (`POST /auth/register`) creates `CUSTOMER` accounts only; `SELLER` accounts must be provisioned directly in the database or via seeding.
@@ -26,7 +27,8 @@ OrderGuard is a Node.js/Express + MongoDB/Mongoose backend and React (Vite + Tai
 ## API Endpoints
 
 ### Health
-- `GET /` — API health check
+- `GET /` — Basic API banner
+- `GET /health` & `GET /api/health` — Readiness check reporting service and MongoDB connection state (`200 ok` when connected, `503 degraded` otherwise)
 
 ### Authentication (`/auth`)
 - `POST /auth/register` — Register a new `CUSTOMER` account
@@ -41,7 +43,7 @@ OrderGuard is a Node.js/Express + MongoDB/Mongoose backend and React (Vite + Tai
 - `DELETE /inventory/:id` — Delete a product (**Auth + `SELLER`**)
 
 ### Orders (`/order`)
-- `POST /order` — Create an order and reserve item stock (**Auth**)
+- `POST /order` — Create an order and reserve item stock (**Auth**; optional `Idempotency-Key` header up to 128 non-whitespace chars for safe retries: returns `201` on creation, `200` on matching retry, `409` on payload mismatch)
 - `GET /order` — List orders (`CUSTOMER` sees own orders; `SELLER` sees all) (**Auth**)
 - `GET /order/:id` — Get order details (scoped to owner for `CUSTOMER`) (**Auth**)
 - `POST /order/status` — Transition order status and update inventory/reserves (**Auth + `SELLER`**)
@@ -100,7 +102,8 @@ npm test
 The unit/controller suite (`tests/*.test.js`) covers:
 - Order state transition rules (`services/ruleEngine.js`)
 - JWT configuration, `auth` / `requireRole` middleware, route protection, and `CUSTOMER`-locked registration
-- Order item validation, duplicate `productId` aggregation, stock exhaustion, standalone rollback behavior, and concurrent `updateOrderStatus` protection
+- Order item validation, `Idempotency-Key` replay/conflict & `E11000` recovery, duplicate `productId` aggregation, stock exhaustion, standalone rollback behavior, and concurrent `updateOrderStatus` protection
+- Health/readiness endpoints (`/health`, `/api/health`) and centralized Express error handling (`middleware/errorMiddleware.js`)
 - Inventory update field allowlisting, `ACTIVE`/`OUT_OF_STOCK` status synchronization, pagination bounds clamping, regex search escaping, `Order` schema indexes, and seller seed helpers
 
 ### Live MongoDB Integration Verification

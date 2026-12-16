@@ -116,6 +116,15 @@ describe("Inventory bounds, allowlist, customer pagination & Order indexes", () 
       true,
       "Expected createdAt index on Order schema"
     );
+
+    const idempotencyIndex = schema
+      .indexes()
+      .find(([fields]) => fields.userId === 1 && fields.idempotencyKey === 1);
+    assert.ok(idempotencyIndex, "Expected compound { userId: 1, idempotencyKey: 1 } index on Order schema");
+    assert.equal(idempotencyIndex[1].unique, true);
+    assert.deepEqual(idempotencyIndex[1].partialFilterExpression, {
+      idempotencyKey: { $type: "string" }
+    });
   });
 
   it("synchronizes Product.status between ACTIVE and OUT_OF_STOCK while preserving DRAFT", async (t) => {

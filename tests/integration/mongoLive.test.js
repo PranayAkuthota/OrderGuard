@@ -202,4 +202,76 @@ describe("Live MongoDB integration verification", () => {
     assert.equal(updated.reservedStock, 5);
     assert.equal(updated.status, "ACTIVE");
   });
+
+  it("enforces Idempotency-Key replay (200), payload conflict (409), concurrent deduplication, and allows multiple unkeyed orders per buyer", async () => {
+    const prod = await Product.create({
+      name: `Idempotency Widget ${runId}`,
+      sku: `IDEM-SKU-${runId}`,
+      price: 30,
+      stock: 10,
+      reservedStock: 0,
+      status: "ACTIVE"
+    });
+    createdProductIds.push(prod._id);
+
+    const idemUser = { id: new mongoose.Types.ObjectId().toString(), role: "CUSTOMER" };
+    const unkeyedPayload = {
+      customerName: "Unkeyed Buyer",
+      customerEmail: `unkeyed-${runId}@example.com`,
+      address: "10 Partial Index Ave",
+      items: [{ productId: prod._id.toString(), quantity: 1 }]
+    };
+
+    // Multiple orders without Idempotency-Key must succeed for the same userId (partial unique index check)
+    const resUnkeyed1 = createHttpCapture();
+    const resUnkeyed2 = createHttpCapture();
+    await orderController.createOrder({ user: idemUser, body: unkeyedPayload }, resUnkeyed1);
+    await orderController.createOrder({ user: idemUser, body: unkeyedPayload }, resUnkeyed2);
+    assert.equal(resUnkeyed1.statusCode, 201);
+    assert.equal(resUnkeyed2.statusCode, 201);
+    createdOrderIds.push(resUnkeyed1.body._id, resUnkeyed2.body._id);
+
+    // Concurrent identical requests with same Idempotency-Key -> one 201, one 200 replay, stock deducted once
+    const idemKey = `live-idem-${runId}`;
+    const keyedPayload = {
+      customerName: "Idem Buyer",
+      customerEmail: `idem-${runId}@example.com`,
+      address: "20 Idempotent Blvd",
+      items: [{ productId: prod._id.toString(), quantity: 2 }]
+    };
+    const resIdemA = createHttpCapture();
+    const resIdemB = createHttpCapture();
+    await Promise.all([
+      orderController.createOrder(
+        { user: idemUser, headers: { "idempotency-key": idemKey }, body: keyedPayload },
+        resIdemA
+      ),
+      orderController.createOrder(
+        { user: idemUser, headers: { "idempotency-key": idemKey }, body: keyedPayload },
+        resIdemB
+      )
+    ]);
+
+    const raceCodes = [resIdemA.statusCode, resIdemB.statusCode].sort();
+    assert.deepEqual(raceCodes, [200, 201]);
+    assert.equal(String(resIdemA.body._id), String(resIdemB.body._id));
+    createdOrderIds.push(resIdemA.body._id);
+
+    // Reusing the same Idempotency-Key with a different payload must return 409 Conflict
+    const resConflict = createHttpCapture();
+    await orderController.createOrder(
+      {
+        user: idemUser,
+        headers: { "idempotency-key": idemKey },
+        body: { ...keyedPayload, items: [{ productId: prod._id.toString(), quantity: 3 }] }
+      },
+      resConflict
+    );
+    assert.equal(resConflict.statusCode, 409);
+
+    // Final stock: 10 - 1 - 1 - 2 = 6; reservedStock = 4
+    const finalProd = await Product.findById(prod._id);
+    assert.equal(finalProd.stock, 6);
+    assert.equal(finalProd.reservedStock, 4);
+  });
 });

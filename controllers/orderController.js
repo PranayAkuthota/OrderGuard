@@ -4,16 +4,69 @@ const Product = require("../models/Product");
 const { canTransition } = require("../services/ruleEngine");
 const { parsePagination, escapeRegex, parseSort } = require("../utils/queryHelpers");
 const { syncProductAvailabilityStatus } = require("../utils/productStatus");
+const {
+  parseIdempotencyKey,
+  computeOrderPayloadHash,
+  isDuplicateKeyError
+} = require("../utils/idempotency");
 
 const ALLOWED_ORDER_SORT_FIELDS = ["createdAt", "totalPrice", "status", "customerName"];
+const ALLOWED_ORDER_STATUSES = new Set([
+  "PENDING",
+  "CONFIRMED",
+  "PACKED",
+  "SHIPPED",
+  "DELIVERED",
+  "CANCELLED"
+]);
 const PRE_SHIPPED_STATUSES = new Set(["PENDING", "CONFIRMED", "PACKED"]);
 const MAX_TRANSACTION_RETRIES = 3;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function createAppError(message, statusCode = 400, extra = {}) {
   const err = new Error(message);
   err.statusCode = statusCode;
   err.isBusinessError = statusCode >= 400 && statusCode < 500;
   return Object.assign(err, extra);
+}
+
+/**
+ * Validate and normalize top-level customer metadata for order creation.
+ */
+function validateOrderCreatePayload(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw createAppError("Customer metadata and order items are required ❌", 400);
+  }
+
+  const { customerName, customerEmail, phone, address, paymentMethod } = body;
+
+  if (typeof customerName !== "string" || !customerName.trim()) {
+    throw createAppError("Customer metadata and order items are required ❌", 400);
+  }
+  if (typeof customerEmail !== "string" || !EMAIL_RE.test(customerEmail.trim())) {
+    throw createAppError("Valid customerEmail is required ❌", 400);
+  }
+  if (typeof address !== "string" || !address.trim()) {
+    throw createAppError("Customer metadata and order items are required ❌", 400);
+  }
+  if (phone !== undefined && phone !== null && typeof phone !== "string") {
+    throw createAppError("Invalid phone number ❌", 400);
+  }
+  if (
+    paymentMethod !== undefined &&
+    paymentMethod !== null &&
+    (typeof paymentMethod !== "string" || !paymentMethod.trim())
+  ) {
+    throw createAppError("Invalid payment method ❌", 400);
+  }
+
+  return {
+    customerName: customerName.trim(),
+    customerEmail: customerEmail.trim(),
+    phone,
+    address: address.trim(),
+    paymentMethod
+  };
 }
 
 /**
@@ -53,7 +106,13 @@ function normalizeAndValidateOrderItems(items) {
  * rather than a business/validation failure.
  */
 function isUnsupportedTransactionError(err) {
-  if (!err || err.isBusinessError || err.name === "ValidationError" || err.name === "CastError") {
+  if (
+    !err ||
+    err.isBusinessError ||
+    isDuplicateKeyError(err) ||
+    err.name === "ValidationError" ||
+    err.name === "CastError"
+  ) {
     return false;
   }
 
@@ -76,6 +135,7 @@ function isTransientTransactionError(err) {
   if (
     !err ||
     err.isBusinessError ||
+    isDuplicateKeyError(err) ||
     err.name === "ValidationError" ||
     err.name === "CastError" ||
     isUnsupportedTransactionError(err)
@@ -97,7 +157,17 @@ function isTransientTransactionError(err) {
  * and standalone compensation paths.
  */
 async function reserveItemsAndCreateOrder(orderInput, { session = null, onReserved = null } = {}) {
-  const { customerName, customerEmail, phone, address, paymentMethod, items, userId } = orderInput;
+  const {
+    customerName,
+    customerEmail,
+    phone,
+    address,
+    paymentMethod,
+    items,
+    userId,
+    idempotencyKey,
+    idempotencyHash
+  } = orderInput;
 
   let totalPrice = 0;
   const orderItemsSnapshot = [];
@@ -151,7 +221,8 @@ async function reserveItemsAndCreateOrder(orderInput, { session = null, onReserv
     paymentMethod,
     items: orderItemsSnapshot,
     totalPrice,
-    status: "PENDING"
+    status: "PENDING",
+    ...(idempotencyKey ? { idempotencyKey, idempotencyHash } : {})
   });
 
   await order.save(session ? { session } : undefined);
@@ -290,34 +361,67 @@ exports.getOrderById = async (req, res) => {
   }
 };
 
+async function findExistingIdempotentOrder(userId, idempotencyKey, session = null) {
+  if (!idempotencyKey) {
+    return null;
+  }
+  const query = Order.findOne({ userId, idempotencyKey });
+  return session ? query.session(session) : query;
+}
+
+function resolveIdempotentReplay(res, existingOrder, idempotencyHash) {
+  if (!existingOrder) {
+    return null;
+  }
+  if (existingOrder.idempotencyHash && existingOrder.idempotencyHash !== idempotencyHash) {
+    return res
+      .status(409)
+      .send("Idempotency-Key was already used with a different order payload ❌");
+  }
+  return res.status(200).json(existingOrder);
+}
+
 // CREATE ORDER
-exports.createOrder = async (req, res) => {
+exports.createOrder = async (req, res, next) => {
   if (!req.user?.id) {
     return res.status(401).send("Access denied ❌");
   }
 
-  const { customerName, customerEmail, phone, address, paymentMethod, items } = req.body;
-
-  if (!customerName || !customerEmail || !address) {
-    return res.status(400).send("Customer metadata and order items are required ❌");
-  }
-
+  let metadata;
+  let idempotencyKey;
   let normalizedItems;
   try {
-    normalizedItems = normalizeAndValidateOrderItems(items);
+    metadata = validateOrderCreatePayload(req.body);
+    idempotencyKey = parseIdempotencyKey(req);
+    normalizedItems = normalizeAndValidateOrderItems(req.body.items);
   } catch (validationErr) {
     return res.status(validationErr.statusCode || 400).send(validationErr.message);
   }
 
+  const idempotencyHash = idempotencyKey
+    ? computeOrderPayloadHash({ ...metadata, items: normalizedItems })
+    : undefined;
+
   const orderInput = {
-    customerName,
-    customerEmail,
-    phone,
-    address,
-    paymentMethod,
+    ...metadata,
     items: normalizedItems,
-    userId: req.user.id
+    userId: req.user.id,
+    ...(idempotencyKey ? { idempotencyKey, idempotencyHash } : {})
   };
+
+  if (idempotencyKey) {
+    try {
+      const existingOrder = await findExistingIdempotentOrder(req.user.id, idempotencyKey);
+      if (existingOrder) {
+        return resolveIdempotentReplay(res, existingOrder, idempotencyHash);
+      }
+    } catch (lookupErr) {
+      if (typeof next === "function") {
+        return next(lookupErr);
+      }
+      return res.status(500).send("Error checking idempotency key ❌");
+    }
+  }
 
   let session = null;
   try {
@@ -326,6 +430,18 @@ exports.createOrder = async (req, res) => {
     for (let attempt = 0; attempt <= MAX_TRANSACTION_RETRIES; attempt += 1) {
       session.startTransaction();
       try {
+        if (idempotencyKey && attempt > 0) {
+          const existingInTx = await findExistingIdempotentOrder(
+            req.user.id,
+            idempotencyKey,
+            session
+          );
+          if (existingInTx) {
+            await session.abortTransaction();
+            return resolveIdempotentReplay(res, existingInTx, idempotencyHash);
+          }
+        }
+
         const result = await processOrderCreation(orderInput, session);
         await session.commitTransaction();
         return res.status(201).json(result);
@@ -336,12 +452,33 @@ exports.createOrder = async (req, res) => {
           // Ignore abort errors when standalone MongoDB does not support transactions or server already aborted
         }
 
+        if (idempotencyKey && isDuplicateKeyError(err)) {
+          const existingAfterConflict = await findExistingIdempotentOrder(
+            req.user.id,
+            idempotencyKey
+          );
+          if (existingAfterConflict) {
+            return resolveIdempotentReplay(res, existingAfterConflict, idempotencyHash);
+          }
+          return res.status(409).send("Concurrent request with matching Idempotency-Key ❌");
+        }
+
         if (isUnsupportedTransactionError(err)) {
           console.warn("MongoDB replica sets are not configured. Falling back to compensatory atomic stock updates...");
           try {
             const result = await processOrderCreationWithCompensation(orderInput);
             return res.status(201).json(result);
           } catch (fallbackErr) {
+            if (idempotencyKey && isDuplicateKeyError(fallbackErr)) {
+              const existingAfterFallback = await findExistingIdempotentOrder(
+                req.user.id,
+                idempotencyKey
+              );
+              if (existingAfterFallback) {
+                return resolveIdempotentReplay(res, existingAfterFallback, idempotencyHash);
+              }
+              return res.status(409).send("Concurrent request with matching Idempotency-Key ❌");
+            }
             console.error("Order creation failed on fallback compensation:", fallbackErr);
             return res.status(fallbackErr.statusCode || 400).send(fallbackErr.message);
           }
@@ -365,6 +502,9 @@ exports.createOrder = async (req, res) => {
       }
     }
   } catch (sessionErr) {
+    if (typeof next === "function") {
+      return next(sessionErr);
+    }
     console.error("Order creation session error:", sessionErr);
     return res.status(sessionErr.statusCode || 500).send(sessionErr.message);
   } finally {
@@ -442,7 +582,7 @@ async function applyInventoryTransition(items, { restoreStock }) {
 }
 
 // UPDATE ORDER STATUS
-exports.updateOrderStatus = async (req, res) => {
+exports.updateOrderStatus = async (req, res, next) => {
   try {
     if (!req.user?.id) {
       return res.status(401).send("Access denied ❌");
@@ -451,14 +591,22 @@ exports.updateOrderStatus = async (req, res) => {
       return res.status(403).send("Access denied: Seller role required ❌");
     }
 
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).send("Order ID and new status are required ❌");
+    }
+
     const { orderId, newStatus } = req.body;
 
     if (!orderId || !newStatus) {
       return res.status(400).send("Order ID and new status are required ❌");
     }
 
-    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+    if (typeof orderId !== "string" || !mongoose.Types.ObjectId.isValid(orderId)) {
       return res.status(400).send("Invalid Order ID ❌");
+    }
+
+    if (typeof newStatus !== "string" || !ALLOWED_ORDER_STATUSES.has(newStatus)) {
+      return res.status(400).send(`Invalid order status: ${newStatus} ❌`);
     }
 
     const order = await Order.findById(orderId);
@@ -503,6 +651,9 @@ exports.updateOrderStatus = async (req, res) => {
 
     res.json(updatedOrder);
   } catch (err) {
+    if (typeof next === "function") {
+      return next(err);
+    }
     console.error("updateOrderStatus error:", err);
     res.status(500).send("Error updating order status ❌");
   }
@@ -510,6 +661,7 @@ exports.updateOrderStatus = async (req, res) => {
 
 exports._helpers = {
   normalizeAndValidateOrderItems,
+  validateOrderCreatePayload,
   isUnsupportedTransactionError,
   isTransientTransactionError
 };
