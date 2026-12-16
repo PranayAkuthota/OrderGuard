@@ -58,11 +58,25 @@ const orderSchema = new mongoose.Schema({
     enum: ["PENDING", "CONFIRMED", "PACKED", "SHIPPED", "DELIVERED", "CANCELLED"],
     default: "PENDING",
     index: true
+  },
+  idempotencyKey: {
+    type: String,
+    trim: true
+  },
+  idempotencyHash: {
+    type: String
   }
 }, {
   timestamps: true
 });
 
 orderSchema.index({ createdAt: -1 });
+orderSchema.index(
+  { userId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: "string" } }
+  }
+);
 
 module.exports = mongoose.model("Order", orderSchema);
